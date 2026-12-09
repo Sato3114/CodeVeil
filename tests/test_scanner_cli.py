@@ -50,3 +50,49 @@ def test_cli_scan_and_restore(tmp_path, capfd):
     assert "+// FictCo edit" in capfd.readouterr().out
     assert main([*prefix, "apply", str(restored)]) == 0
     assert (original / "sample.c").read_bytes().endswith(b"// FictCo edit\n")
+
+
+def test_multiline_comments_cross_file_macros_and_optional_text(tmp_path, capfd):
+    base = tmp_path.resolve()
+    source = base / "code"
+    source.mkdir()
+    home = base / "private"
+    args = ["--config-dir", str(home)]
+    assert main([*args, "init"]) == 0
+    (home / "codeveil.yaml").write_text(
+        yaml.safe_dump({"original": str(source), "allow": ["**/*"]}), encoding="utf-8"
+    )
+    (source / "headers.h").write_bytes(b"#define COMPANY_MACRO 42\n")
+    (source / "source.c").write_bytes(
+        "/* 架空社\r\n  AlphaName */\nint value = COMPANY_MACRO;\n".encode("utf-8")
+    )
+    (source / "+Makefile").write_bytes(b"buildName = demo\n")
+    assert main([*args, "scan", "--text"]) == 0
+    report = json.loads(capfd.readouterr().out)
+    entries = {(row["category"], row["value"]): row for row in report["candidates"]}
+    assert entries["comment_part", "Name"]["locations"] == [
+        {"path": "source.c", "line": 2, "column": 8},
+    ]
+    assert entries["macro", "COMPANY_MACRO"]["frequency"] == 2
+    assert entries["text", "Name"]["locations"][0]["column"] == 6
+    assert main([*args, "scan", "--format", "csv"]) == 0
+    rows = list(csv.DictReader(io.StringIO(capfd.readouterr().out)))
+    assert any(row["value"] == "'+Makefile" and row["path"] == "'+Makefile" for row in rows)
+
+
+def test_include_warning_when_only_contents_change(tmp_path, capfd):
+    base = tmp_path.resolve()
+    source = base / "code"
+    source.mkdir()
+    home = base / "private"
+    exchange = base / "exchange"
+    exchange.mkdir()
+    args = ["--config-dir", str(home)]
+    assert main([*args, "init"]) == 0
+    (home / "codeveil.yaml").write_text(
+        yaml.safe_dump({"original": str(source), "allow": ["**/*.c"]}), encoding="utf-8"
+    )
+    (home / "dictionary.yaml").write_bytes(b"FictCo: VeilCo\n")
+    (source / "source.c").write_bytes(b'#include "FictCo.h"\n')
+    assert main([*args, "export", str(exchange)]) == 0
+    assert "include path changed" in capfd.readouterr().err

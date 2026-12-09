@@ -1,17 +1,27 @@
-# Relative original paths are resolved from the private config directory.
 # Use an absolute path for a sibling checkout.
 original: /absolute/path/to/FictionalProject
 allow:
-  - src/FictCo.c
-  - src/FictCo.h
-  - notes.txt
+  - "**/*.c"
+  - "**/*.h"
+  - "**/*.mk"
+  - "**/Makefile"
+  - "**/*.hwp"
+  - "**/*.hws"
 exclude:
-  - notes.txt
-preserve: []
+  - "**/build/**"
+  - "**/debug/**"
+  - "**/release/**"
+preserve:
+  - "**/*.hwp"
+  - "**/*.hws"
+  - "**/Makefile"
 encoding: null
+encoding_overrides:
+  "**/*.hwp": cp932
+  "**/*.hws": cp932
 transform:
   content: true
   root_name: false
   directory_names: false
-  file_names: true
+  file_names: false
 approved_residuals: {}

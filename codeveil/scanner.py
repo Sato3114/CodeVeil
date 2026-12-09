@@ -25,10 +25,29 @@ def pieces(value):
             offset += len(part)
 
 
-def scan(config):
+def includes_changed(text, dictionary):
+    if not dictionary.forward:
+        return False
+    replace = dictionary.replacement()
+    tree = Parser(Language(tree_sitter_c.language())).parse(text.encode("utf-8"))
+    pending = [tree.root_node]
+    while pending:
+        node = pending.pop()
+        if node.type == "preproc_include":
+            path = node.child_by_field_name("path")
+            if path is not None:
+                value = path.text.decode("utf-8")
+                if replace(value) != value:
+                    return True
+        pending.extend(node.named_children)
+    return False
+
+
+def scan(config, *, scan_text=False):
     parser = Parser(Language(tree_sitter_c.language()))
     occurrences = defaultdict(list)
     diagnostics = []
+    macros, identifiers = set(), []
 
     def collect(value, category, path, line=None, column=None, *, tokens=True):
         if not value:
@@ -38,26 +57,38 @@ def scan(config):
         if tokens:
             for token, offset in pieces(value):
                 if token != value:
+                    prefix = value[:offset]
+                    lines = prefix.count("\n")
+                    token_column = (
+                        None if column is None else
+                        len(prefix.rsplit("\n", 1)[-1]) + 1 if lines else column + offset
+                    )
                     occurrences[category + "_part", token].append({
-                        **location, "column": None if column is None else column + offset,
+                        **location,
+                        "line": None if line is None else line + lines,
+                        "column": token_column,
                     })
 
     collect(config.original.name, "project_name", ".")
     directories = set()
-    for source in sorted(config.selected):
+    for source in config.selected_files():
         parts = relative_parts(source)
         path = absolute_path(config.original.joinpath(*parts))
-        data = read_file(path)
         for index, name in enumerate(parts[:-1], start=1):
             relative = "/".join(parts[:index])
             if relative not in directories:
                 collect(name, "directory_name", relative)
                 directories.add(relative)
         collect(parts[-1], "file_name", source)
-        if path.suffix.lower() not in {".c", ".h"}:
+        is_c = path.suffix.lower() in {".c", ".h"}
+        if not is_c and not scan_text:
             continue
-
-        text, _ = decode(data, config.encoding)
+        text, _ = decode(read_file(path), config.encoding_for(source))
+        if not is_c:
+            for line, content in enumerate(text.split("\n"), start=1):
+                for token, offset in pieces(content):
+                    collect(token, "text", source, line, offset + 1, tokens=False)
+            continue
         encoded = text.encode("utf-8")
         tree = parser.parse(encoded)
         # Tree-sitter columns are byte offsets. The report uses Unicode code points.
@@ -65,16 +96,6 @@ def scan(config):
             line, byte_column = node.start_point
             prefix = encoded[node.start_byte - byte_column:node.start_byte]
             return line + 1, len(prefix.decode("utf-8")) + 1
-
-        macros = set()
-        pending = [tree.root_node]
-        while pending:
-            node = pending.pop()
-            if node.type in MACRO_DEFINITIONS:
-                name = node.child_by_field_name("name")
-                if name is not None:
-                    macros.add(name.text.decode("utf-8"))
-            pending.extend(reversed(node.children))
 
         pending = [(tree.root_node, None)]
         while pending:
@@ -84,6 +105,11 @@ def scan(config):
                 line, column = position(node)
                 diagnostics.append({"path": source, "line": line, "column": column,
                                     "message": f"{'Missing' if node.is_missing else 'Invalid'} {kind}"})
+            if kind in MACRO_DEFINITIONS:
+                name = node.child_by_field_name("name")
+                if name is not None:
+                    macros.add(name.text.decode("utf-8"))
+
             category = None
             value = node.text.decode("utf-8") if not node.child_count or kind in (
                 "string_literal", "system_lib_string", "comment"
@@ -94,13 +120,14 @@ def scan(config):
                 category = "include_path"
                 value = node.text.decode("utf-8")
             elif kind in IDENTIFIERS:
-                is_macro = value in macros or (
-                    parent is not None and (
-                        parent.type == "preproc_defined" or
-                        (parent.type == "preproc_ifdef" and parent.child_by_field_name("name") == node)
-                    )
+                is_macro = parent is not None and (
+                    parent.type == "preproc_defined" or
+                    (parent.type == "preproc_ifdef" and parent.child_by_field_name("name") == node)
                 )
-                category = "macro" if is_macro else "identifier"
+                if is_macro:
+                    category = "macro"
+                else:
+                    identifiers.append((value, source, *position(node)))
             elif kind == "comment":
                 category = "comment"
             elif kind in {"string_literal", "system_lib_string"}:
@@ -110,7 +137,7 @@ def scan(config):
             if category:
                 line, column = position(node)
                 collect(value, category, source, line, column,
-                        tokens="\n" not in value and "\r" not in value)
+                        tokens=category == "comment" or "\n" not in value)
             # Descend into strings and includes for ERROR and missing nodes only.
             if category in {"include_path", "string_literal", "comment"}:
                 if node.has_error:
@@ -119,6 +146,9 @@ def scan(config):
                             pending.append((child, node))
             else:
                 pending.extend((child, node) for child in reversed(node.children))
+
+    for value, source, line, column in identifiers:
+        collect(value, "macro" if value in macros else "identifier", source, line, column)
 
     return {
         "candidates": [
@@ -130,6 +160,15 @@ def scan(config):
     }
 
 
+def csv_cell(value):
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n"))
+        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+    ):
+        return "'" + value
+    return value
+
+
 def format_report(report, format_name):
     if format_name == "json":
         return json.dumps(report, ensure_ascii=False, indent=2) + "\n"
@@ -138,9 +177,9 @@ def format_report(report, format_name):
     writer.writerow(("category", "value", "frequency", "path", "line", "column", "message"))
     for candidate in report["candidates"]:
         for location in candidate["locations"]:
-            writer.writerow((candidate["category"], candidate["value"], candidate["frequency"],
-                             location["path"], location["line"], location["column"], ""))
+            writer.writerow((candidate["category"], csv_cell(candidate["value"]), candidate["frequency"],
+                             csv_cell(location["path"]), location["line"], location["column"], ""))
     for item in report["diagnostics"]:
-        writer.writerow(("parse_error", "", "", item["path"], item["line"], item["column"],
-                         item["message"]))
+        writer.writerow(("parse_error", "", "", csv_cell(item["path"]), item["line"], item["column"],
+                         csv_cell(item["message"])))
     return buffer.getvalue()

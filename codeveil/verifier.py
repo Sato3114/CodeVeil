@@ -1,6 +1,5 @@
 """Portable path rules, link checks, and tree fingerprints."""
 import hashlib
-import os
 import re
 import stat
 import unicodedata
@@ -8,9 +7,10 @@ from pathlib import Path
 
 from .dictionary import CodeVeilError
 
-RESERVED = {".git", ".svn", ".hg", ".bzr", "_svn", ".gitignore", ".gitattributes",
-            ".gitmodules", ".hgignore", ".codeveil", "codeveil.yaml", "dictionary.yaml",
-            "state.json"}
+VCS = {".git", ".svn", ".hg", ".bzr", "_svn", ".gitignore", ".gitattributes",
+       ".gitmodules", ".hgignore"}
+PRIVATE = {".codeveil", "codeveil.yaml", "dictionary.yaml", "state.json", "state.lock",
+           ".codeveil-recovery"}
 
 
 def portable_key(component):
@@ -18,7 +18,7 @@ def portable_key(component):
 
 
 def private_name(component):
-    return portable_key(component).rstrip(" .") in RESERVED
+    return portable_key(component).rstrip(" .") in VCS | PRIVATE
 
 
 def validate_component(component):
@@ -62,8 +62,7 @@ def inspect(path, *, missing=False):
         if missing:
             return None
         raise
-    attributes = getattr(entry, "st_file_attributes", 0)
-    if stat.S_ISLNK(entry.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    if is_link(entry):
         raise CodeVeilError(f"Link or reparse point is forbidden: {path}")
     if not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)):
         raise CodeVeilError(f"Unsupported filesystem entry: {path}")
@@ -93,20 +92,30 @@ def isolated(*paths):
                 raise CodeVeilError("Workspace paths must be disjoint")
 
 
-def walk(root, *, private=False, reject_private=False):
+def is_link(entry):
+    attributes = getattr(entry, "st_file_attributes", 0)
+    return stat.S_ISLNK(entry.st_mode) or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def walk(root, *, selection=False, edited=False, skip_dir=None):
     if not stat.S_ISDIR(inspect(root).st_mode):
         raise CodeVeilError(f"Expected a directory: {root}")
     pending = [root]
     while pending:
-        for path in sorted(pending.pop().iterdir()):
-            if private_name(path.name) and not private:
-                if reject_private:
+        directory = pending.pop()
+        inspect(directory)
+        for path in sorted(directory.iterdir()):
+            key = portable_key(path.name).rstrip(" .")
+            if key in VCS | PRIVATE:
+                if edited and key in PRIVATE:
                     raise CodeVeilError(f"Private entry in workspace: {path.relative_to(root)}")
                 continue
-            entry = inspect(path)
+            entry = path.lstat() if selection else inspect(path)
+            if is_link(entry) or not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)):
+                continue
             is_dir = stat.S_ISDIR(entry.st_mode)
             yield path, is_dir
-            if is_dir:
+            if is_dir and (skip_dir is None or not skip_dir(path)):
                 pending.append(path)
 
 
@@ -120,16 +129,6 @@ def read_file(path):
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
-
-def snapshot(root):
-    entries = {}
-    for path, is_dir in walk(root):
-        relative = path.relative_to(root).as_posix()
-        if is_dir:
-            entries[relative] = ["directory", path.stat().st_mode & 0o777]
-        else:
-            entries[relative] = [digest(read_file(path)), path.stat().st_mode & 0o777]
-    return entries
 
 
 def require_residual_approval(text, dictionary, approved, location):
