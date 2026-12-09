@@ -637,3 +637,48 @@ def test_restore_rejects_characters_unrepresentable_in_original_encoding(project
     with pytest.raises(CodeVeilError, match="delete.c: restored content cannot be encoded as cp932"):
         restore(config, edited, base / "restored", input_encodings=[("delete.c", "utf-8")])
     assert not list((base / "restored").iterdir())
+
+
+@pytest.mark.parametrize(("codec", "content"), [
+    ("utf-8-sig", "// 架空社\n"),
+    ("utf-8-sig", ""),
+    ("utf-8", ""),
+    ("cp932", "// 架空社\r\n"),
+    ("utf-8", "int count;"),
+])
+@pytest.mark.parametrize("added", [True, False], ids=["add", "delete"])
+def test_diff_distinguishes_absent_and_empty_files(project, codec, content, added):
+    base, source, home = project
+    name = "edge.c"
+    original = source / name
+    data = content.encode(codec)
+    if not added:
+        original.write_bytes(data)
+    config = update_settings(home, allow=["**/*.c"], encoding_overrides={name: codec})
+    edited = export(config, base / "exchange")
+    if added:
+        (edited / name).write_bytes(data)
+    else:
+        (edited / name).unlink()
+    restored = restore(config, edited, base / "restored")
+    old_label, new_label = ("/dev/null", f"b/{name}") if added else (f"a/{name}", "/dev/null")
+    expected = f"--- {old_label}\n+++ {new_label}\n"
+    if content:
+        hunk = "-0,0 +1" if added else "-1 +0,0"
+        sign = "+" if added else "-"
+        expected += f"@@ {hunk} @@\n{sign}{content}"
+        if not content.endswith("\n"):
+            expected += "\n\\ No newline at end of file\n"
+    # Compare the full result, including BOM-free headers and retained CRLF.
+    assert "".join(diff(config, restored)) == expected
+
+
+def test_restore_explains_reverse_path_failure_before_allow_check(project):
+    base, _, home = project
+    config = Config.load(home)
+    edited = export(config, base / "exchange")
+    (edited / "unlisted").mkdir()
+    (edited / "unlisted" / "FictCo.c").write_bytes(b"int new_file;\n")
+    with pytest.raises(CodeVeilError, match=r"unlisted/FictCo\.c: .*cannot be reversed unambiguously"):
+        restore(config, edited, base / "restored")
+    assert not list((base / "restored").iterdir())

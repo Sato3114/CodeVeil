@@ -331,7 +331,10 @@ def restore(config, edited, parent, include=(), preserve=(), renames=(), *,
 
     translated = {}
     for name in paths:
-        original = translate_path(name, config, checked_reverse)
+        try:
+            original = translate_path(name, config, checked_reverse)
+        except CodeVeilError as error:
+            raise CodeVeilError(f"{name}: cannot restore path: {error}") from error
         if name in permitted and config.is_excluded(original):
             raise CodeVeilError(f"An explicitly excluded path cannot be restored: {name}")
         if name in expected or name in permitted or config.matches(original):
