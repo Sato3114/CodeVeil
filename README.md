@@ -1,61 +1,124 @@
 # CodeVeil
 
-C 言語のソースツリーに含まれる固有名称を、ローカルで仮名化する Python CLI です。外部で編集した結果を別のディレクトリへ復元し、差分を確認してから明示的に原本へ反映できます。通常のディレクトリ、Git 作業ツリー、SVN 作業コピーで同じ操作を使います。
+CodeVeil は、C プロジェクトの顧客名や製品名などを別の名前に置き換え、外部で編集した変更を元の名前に戻すためのコマンドラインツールです。たとえば、外部の AI に `FictCo` という顧客名を見せずにコードの修正を依頼したいときに使えます。CodeVeil の処理は手元の端末で完結します。
+
+```text
+原本 ── export ──▶ 仮名化した作業コピー ── 外部で編集
+                          │
+                       restore
+                          ▼
+                     復元したコピー ── diff で確認 ──▶ apply で原本へ反映
+```
+
+外部に渡すのは **内容を確認した作業コピーだけ**です。原本、名前の対応表（辞書）、スキャン結果、復元したコピーには元の名前が含まれる可能性があります。外部ツールにそれらの読み取り権限を与えないでください。仮名化は指定した名前を隠すための処理です。共有してよいソースコードかどうかは利用者が判断します。
 
 ## インストール
 
-Python 3.10 以上が必要です。Windows、macOS、Linux で同じ pip コマンドを使用できます。Windows では WSL や Docker は不要です。
+Python 3.10 以上が必要です。Windows、macOS、Linux に対応し、Windows では WSL や Docker は不要です。
+
+1. このリポジトリをクローンするか、GitHub の **Code → Download ZIP** から取得して展開します。
+2. ターミナルで、ダウンロードした `pyproject.toml` があるフォルダーを開きます。
+3. 仮想環境を作り、使用する端末に合ったコマンドで有効にします。仮想環境に入れたライブラリは、ほかの Python プロジェクトと分けて管理できます。
+
+```sh
+python -m venv .venv
+```
+
+| 端末 | 有効化コマンド |
+| --- | --- |
+| Windows PowerShell | `.\.venv\Scripts\Activate.ps1` |
+| Windows コマンドプロンプト | `.venv\Scripts\activate.bat` |
+| macOS / Linux の bash・zsh | `source .venv/bin/activate` |
 
 ```sh
 python -m pip install .
 codeveil --help
 ```
 
-開発時は `python -m pip install -e ".[test]"` の後に `python -m pytest` を実行します。uv を使う場合は `uv sync --extra test` と `uv run pytest` でも実行できます。
+`python` が見つからない場合、Windows では最初のコマンドに `py -3`、macOS / Linux では `python3` を試してください。仮想環境を有効にできない場合の実行方法もあります。 [使い方ガイド](docs/USAGE.md#仮想環境を有効にできないとき)
 
-## 架空プロジェクトでの例
+## まず架空のプロジェクトで試す
 
-原本 `FictionalProject` に `src/FictCo.c` と `src/FictCo.h` がある例です。原本、設定用ディレクトリ、交換用ディレクトリ、復元用ディレクトリを互いに重ならない場所に置きます。次のコマンドの前に、原本の外に空の `exchange` と `restored` を作成します。
+### 1. サンプルと作業場所を用意する
+
+仮想環境を有効にした端末で、リポジトリの外に空のフォルダーを作り、そのフォルダーに移動します。以下のコマンドはすべてそこから実行します。
 
 ```sh
+mkdir FictionalProject
+mkdir exchange
+mkdir restored
 codeveil --config-dir private init
 ```
 
-`private/codeveil.yaml` に原本の絶対パスと出力するファイルを設定します。Windows の例は `C:/work/FictionalProject` です。内部のファイルパスには全 OS で `/` を使います。設定例と架空の辞書を参照できます。[設定例](examples/codeveil.yaml) · [辞書例](examples/dictionary.yaml)
+`FictionalProject/main.c` をテキストエディターで作り、次の内容を UTF-8（BOM なしでも可）で保存します。Windows でファイル名に `.txt` が付かないように確認してください。
+
+```c
+int FictCo_limit = 10;
+```
+
+### 2. どのファイルを渡し、どの名前を隠すか指定する
+
+`private/codeveil.yaml` の内容を以下に置き換えます。`original` には、手順1で作った `FictionalProject` の絶対パスを入力してください。サンプルの `/path/to/...` は各自の実際のパスに置き換えます。Windows でも `C:/work/demo/FictionalProject` のように `/` を使えます。
+
+```yaml
+original: "/path/to/demo/FictionalProject"
+allow:
+  - main.c
+```
+
+次のコマンドで、選んだファイルから名前の候補を探せます。出力の中に `FictCo` が見つかるはずです。候補のうち、実際に隠す名前は利用者が選びます。
 
 ```sh
 codeveil --config-dir private scan --format csv --output private/candidates.csv
+```
+
+`private/dictionary.yaml` の内容を以下に置き換えます。`FictCo` が原本にある名前、`VeilCo` が外部向けの名前です。
+
+```yaml
+FictCo: VeilCo
+```
+
+### 3. 作業コピーを作り、編集する
+
+```sh
 codeveil --config-dir private export exchange
 ```
 
-Scanner の頻度は構文分類と候補文字列ごとに集計します。C ソースは `.c` と `.h` が対象で、位置は 1 始まりの行番号と Unicode コードポイント単位の列番号です。構文エラーは JSON の `diagnostics` または CSV の `parse_error` に現れます。複数行コメントの部分候補も実際の行・列を記録します。マクロ分類は選択済みの C ソースとヘッダーで検出した定義名に基づく推定です。Makefile なども調べる場合は `scan --text` を追加します。CSV は数式として解釈されやすいセルにアポストロフィを付けます。元の値が必要な場合は JSON を使用してください。スキャン結果を見て必要な語を辞書に登録します。辞書、スキャン結果、ハッシュを含む `private` は手元に保管し、外部に渡す対象は `exchange/FictionalProject` のみにします。外部エージェントから原本と設定ディレクトリへの読み取りも隔離してください。仮名化済みツリーは独立した Git リポジトリとして利用できます。`.git`、`.svn` と `.gitignore`、`.gitattributes`、`.gitmodules` などはエクスポート・復元から除外されます。
+`exchange/FictionalProject/main.c` を開き、`int VeilCo_limit = 10;` になっていることを確認します。外部での編集を試すため、**こちらのファイル**の `10` を `20` に変えて保存してください。
 
-外部編集後に復元し、差分を確認してから必要に応じて適用します。
+実際の利用でも、外部に渡す前に作業コピーの中身を確認します。別の端末やフォルダーへコピーする場合は、作業コピーのルートにある隠しファイル `.codeveil-session.json` も一緒に渡します。これは同じエクスポートから作られたコピーかを確認するための識別ファイルです。
+
+### 4. 元の名前に戻し、差分を確認する
 
 ```sh
 codeveil --config-dir private restore exchange/FictionalProject restored
 codeveil --config-dir private diff restored/FictionalProject
+```
+
+`restore` は `restored/FictionalProject` に新しいコピーを作ります。差分の `-` は原本の行、`+` は復元後の行です。表示例では名前が `FictCo` に戻り、値だけが変わっています。
+
+```diff
+-int FictCo_limit = 10;
++int FictCo_limit = 20;
+```
+
+この時点で原本にはまだ `10` が残っています。反映する場合だけ、以下を実行します。
+
+```sh
 codeveil --config-dir private apply restored/FictionalProject
 ```
 
-新規ファイルは逆変換後の原本相対パスが `allow` に一致し、`exclude` に一致しなければ復元候補になります。許可リスト外のファイルを意図的に追加するには、作業ツリー内でのパスを `restore --include src/new.c` で指定します。除外設定が優先されます。改名と編集を同時に行った場合は、`--rename src/old.c src/new.c` で旧ファイルの文字コードと保持設定を引き継げます。`--include` で加えたファイルの内容を逆変換しない場合は `--preserve src/new.c` も指定します。
+## 実際のプロジェクトで使うとき
 
-`restore` は追加・変更・削除の一覧を表示します。作業ツリーから消えたエクスポート済みファイルは削除候補です。改名の旧パスも削除に含まれます。`diff` を確認して削除を適用する場合のみ、`codeveil --config-dir private apply --allow-delete restored/FictionalProject` を実行します。
+- `allow` に共有するファイルを指定します。たとえば `"**/*.c"` は階層を問わず C ソースを選びます。`exclude` には共有対象から外すパスを指定できます。
+- 対応表は大文字・小文字を区別します。原本名に `FictCo` と `FICTCO` があれば、それぞれの扱いを決めてください。
+- 既知の名前が未承認のまま残っていれば、エクスポートは止まります。初期設定ではファイルの中身だけを変換するので、ファイル名やフォルダー名に顧客名を使っている場合も報告されます。
+- 削除や改名が差分に含まれる場合は、内容を確認して `apply --allow-delete` を使います。エクスポートした原本ファイルに別の変更を加えた場合は、そのまま適用できません。
 
-## 設定と検証
+| 読みたいこと | 参照先 |
+| --- | --- |
+| 実際の設定、よくあるエラー、手動復旧 | [使い方ガイド](docs/USAGE.md) |
+| 設計の意図、コマンドごとの処理、データの扱い | [設計・動作仕様](SPEC.md) |
+| 設定ファイルと辞書の全体例 | [設定例](examples/codeveil.yaml) ・ [辞書例](examples/dictionary.yaml) |
 
-- `allow`、`exclude`、`preserve` は完全一致パスまたは glob を受け付けます。`*` は同一階層でゼロ文字以上、`?` は同一階層の1文字、階層全体を表す `**` はゼロ階層以上に一致します。`**/*.c` はルート直下にも一致します。区切りは `/` で、すべての OS で大文字・小文字を区別します。`exclude` が優先され、`preserve` は選択済みファイルの内容変換を省きます。
-- `transform` の `content`、`root_name`、`directory_names`、`file_names` は独立しています。ルート名を変換した場合は、export が表示したルートを restore に渡します。名前変換が無効な状態で C の include パスが内容変換で変わる場合、export は警告します。
-- 辞書は大文字・小文字を区別します。曖昧な辞書、既存の仮名との衝突、往復で戻らない変換はエラーになります。変換を無効にした場所も原語の残存を検査します。意図して許可する場合は `approved_residuals` の `root`、`path:src/VeilCo.c`、`content:src/VeilCo.c` などに許可する原語を指定します。
-- BOM 付き UTF-8 は BOM で判別します。BOM なしは既定で UTF-8 を優先し、厳密デコードに失敗した場合は CP932 を試します。`encoding_overrides` には原本相対パスか glob と、`utf-8`、`utf-8-sig` または `cp932` を指定できます。完全一致が優先され、複数の glob が異なる文字コードを指定する場合はエラーです。既存ファイルの復元先には記録済みの文字コードを使います。編集側で文字コードが変わった場合や判定が曖昧な場合は、`restore --input-encoding src/example.c utf-8` のように編集側の文字コードを指定します。
-- 設定ディレクトリは1件のエクスポート状態を保持します。別の作業には別の設定ディレクトリを使います。既存セッションを置き換える場合は `export --replace-session` を指定し、新しい出力先を使います。旧版の状態ファイルを利用中の場合も、新しいセッションでエクスポートし直してください。
-
-## 適用と復旧
-
-`apply` はエクスポート時に選択された原本ファイルの内容と、適用先のパス衝突を検証します。対象外のビルド成果物やログの更新は、適用先と衝突しない限り妨げになりません。原本ルートや未変更ファイルは置き換えず、変更ファイルは同じディレクトリ内の一時ファイルから置換します。既存ファイルを上書きしないよう、新規ファイルは排他的に作成します。通常の削除で空になったディレクトリは保持し、改名などを妨げる場合に限って、削除予定ファイルだけを含むディレクトリを取り除きます。
-
-変更・削除の前に、設定ディレクトリの `.codeveil-recovery` 内に元ファイルをバックアップします。通常の I/O 失敗時は実行済みの操作を巻き戻します。巻き戻しに失敗した場合は、エラーに表示されたバックアップの `plan.json` で対象を確認し、`files/` から原本へ戻してください。追加予定ファイルが残った場合は、事前から存在したファイルでないことを確認してから取り除きます。強制終了や電源断からの自動復旧には対応していません。強制終了後の `state.lock` は、実行中の処理がないことを確認し、残っているバックアップを確認したうえで削除できます。適用中は、エディタ、ビルド、VCS などから原本を同時に変更しないでください。
-
-仮名化済みコードのビルドや意味的等価性は保証されません。パス変換と include 参照、HEW 固有の管理情報の整合性は利用者が確認してください。既知の辞書原語の残存検査は、未知の機密情報やコードの機密性を保証するものではありません。
-
-[初期版仕様](SPEC.md)
+開発用のテストは `python -m pip install -e ".[test]"` の後、`python -m pytest` で実行できます。
