@@ -122,3 +122,9 @@ codeveil --config-dir private apply restored/FictionalProject
 | 設定ファイルと辞書の全体例 | [設定例](examples/codeveil.yaml) ・ [辞書例](examples/dictionary.yaml) |
 
 開発用のテストは `python -m pip install -e ".[test]"` の後、`python -m pytest` で実行できます。
+
+## ライセンス
+
+CodeVeil は MIT ライセンスで公開しています。 [LICENSE](LICENSE)
+
+実行時ライブラリの PyYAML、py-tree-sitter、tree-sitter-c は pip が個別の依存パッケージとしてインストールします。各パッケージには上流のライセンスが適用されます。 [PyYAML](https://github.com/yaml/pyyaml) · [py-tree-sitter](https://github.com/tree-sitter/py-tree-sitter) · [tree-sitter-c](https://github.com/tree-sitter/tree-sitter-c)
