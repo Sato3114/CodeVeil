@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codeveil"
+version = "0.1.0"
+description = "Local reversible pseudonymization for source trees"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6,<7", "tree-sitter>=0.25,<0.26", "tree-sitter-c>=0.24,<0.25"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+codeveil = "codeveil.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["codeveil*"]

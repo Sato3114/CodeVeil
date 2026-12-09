@@ -1,0 +1,17 @@
+# Relative original paths are resolved from the private config directory.
+# Use an absolute path for a sibling checkout.
+original: /absolute/path/to/FictionalProject
+allow:
+  - src/FictCo.c
+  - src/FictCo.h
+  - notes.txt
+exclude:
+  - notes.txt
+preserve: []
+encoding: null
+transform:
+  content: true
+  root_name: false
+  directory_names: false
+  file_names: true
+approved_residuals: {}
