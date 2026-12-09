@@ -25,22 +25,54 @@ def pieces(value):
             offset += len(part)
 
 
-def includes_changed(text, dictionary):
-    if not dictionary.forward:
-        return False
-    replace = dictionary.replacement()
-    tree = Parser(Language(tree_sitter_c.language())).parse(text.encode("utf-8"))
-    pending = [tree.root_node]
+def include_references(text, parser):
+    pending = [parser.parse(text.encode("utf-8")).root_node]
     while pending:
         node = pending.pop()
-        if node.type == "preproc_include":
-            path = node.child_by_field_name("path")
-            if path is not None:
-                value = path.text.decode("utf-8")
-                if replace(value) != value:
-                    return True
-        pending.extend(node.named_children)
-    return False
+        if node.type != "preproc_include":
+            pending.extend(reversed(node.named_children))
+            continue
+        path = node.child_by_field_name("path")
+        if path is None or path.type not in {"system_lib_string", "string_literal"}:
+            continue
+        reference = path.text.decode("utf-8")
+        if len(reference) >= 2 and (reference[0], reference[-1]) in {('"', '"'), ("<", ">")}:
+            yield path.start_point.row + 1, reference
+
+
+def include_warnings(text, output, config, source, *, content_enabled):
+    directory_names = config.flags.get("directory_names")
+    file_names = config.flags.get("file_names")
+    if not config.dictionary.forward or (text == output and not (directory_names or file_names)):
+        return
+    parser = Parser(Language(tree_sitter_c.language()))
+    before_refs = dict(include_references(text, parser))
+    if not before_refs:
+        return
+    after_refs = before_refs if text == output else dict(include_references(output, parser))
+    replace = config.dictionary.replacement()
+    for line, before in before_refs.items():
+        after = after_refs.get(line)
+        parts = re.split(r"([/\\])", before[1:-1])
+        if directory_names:
+            parts[:-1:2] = [replace(part) for part in parts[:-1:2]]
+        if file_names:
+            parts[-1] = replace(parts[-1])
+        expected = before[0] + "".join(parts) + before[-1]
+        if after == expected:
+            continue
+        if after is None:
+            reason = "the transformed text has no recognized literal include at this line"
+            after_display = "<unrecognized>"
+        elif content_enabled:
+            reason = "directory and file name settings imply a different reference"
+            after_display = repr(after)
+        else:
+            reason = "content is preserved or disabled while path name transformation is enabled"
+            after_display = repr(after)
+        change = "changed" if before != after else "unchanged"
+        yield (f"{source}:{line}: include path {change}: {before!r} -> {after_display}; "
+               f"{reason} (estimated path: {expected!r})")
 
 
 def scan(config, *, scan_text=False):

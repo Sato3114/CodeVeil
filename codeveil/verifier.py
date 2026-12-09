@@ -3,13 +3,15 @@ import hashlib
 import re
 import stat
 import unicodedata
+from bisect import bisect_right
 from pathlib import Path
 
 from .dictionary import CodeVeilError
 
 VCS = {".git", ".svn", ".hg", ".bzr", "_svn", ".gitignore", ".gitattributes",
        ".gitmodules", ".hgignore"}
-PRIVATE = {".codeveil", "codeveil.yaml", "dictionary.yaml", "state.json", "state.lock",
+SESSION_MARKER = ".codeveil-session.json"
+PRIVATE = {SESSION_MARKER, ".codeveil", "codeveil.yaml", "dictionary.yaml", "state.json", "state.lock",
            ".codeveil-recovery"}
 
 
@@ -97,7 +99,7 @@ def is_link(entry):
     return stat.S_ISLNK(entry.st_mode) or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def walk(root, *, selection=False, edited=False, skip_dir=None):
+def walk(root, *, selection=False, edited=False, skip_dir=None, session_marker=False):
     if not stat.S_ISDIR(inspect(root).st_mode):
         raise CodeVeilError(f"Expected a directory: {root}")
     pending = [root]
@@ -106,6 +108,8 @@ def walk(root, *, selection=False, edited=False, skip_dir=None):
         inspect(directory)
         for path in sorted(directory.iterdir()):
             key = portable_key(path.name).rstrip(" .")
+            if session_marker and directory == root and path.name == SESSION_MARKER:
+                continue
             if key in VCS | PRIVATE:
                 if edited and key in PRIVATE:
                     raise CodeVeilError(f"Private entry in workspace: {path.relative_to(root)}")
@@ -130,8 +134,16 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-
-def require_residual_approval(text, dictionary, approved, location):
+def residual_findings(text, dictionary, approved, location):
+    starts = None
     for term in dictionary.forward:
-        if term in text and term not in approved.get(location, ()):
-            raise CodeVeilError(f"Unapproved original term remains at {location}")
+        if term in approved.get(location, ()):
+            continue
+        offset = text.find(term)
+        while offset != -1:
+            if starts is None:
+                starts = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text))]
+            line = bisect_right(starts, offset)
+            column = offset - starts[line - 1] + 1
+            yield f"Unapproved original term remains at {location} (line {line}, column {column}): {term!r}"
+            offset = text.find(term, offset + 1)

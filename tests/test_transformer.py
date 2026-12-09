@@ -37,3 +37,16 @@ def test_existing_pseudonym_and_boundary_collision():
 def test_invalid_encoding():
     with pytest.raises(UnicodeError):
         decode(codecs.BOM_UTF8 + b"\xff")
+
+
+@pytest.mark.parametrize("declared", ["utf-8", "cp932"])
+def test_decode_rejects_bom_conflicting_with_explicit_encoding(declared):
+    with pytest.raises(CodeVeilError, match="UTF-8 BOM conflicts"):
+        decode("架空社".encode("utf-8-sig"), declared)
+
+
+def test_bom_required_by_explicit_utf8_sig():
+    assert decode(b"\xef\xbb\xbfhello") == ("hello", "utf-8-sig")
+    assert decode(b"\xef\xbb\xbfhello", "utf-8-sig") == ("hello", "utf-8-sig")
+    with pytest.raises(CodeVeilError, match="requires a UTF-8 BOM"):
+        decode(b"hello", "utf-8-sig")

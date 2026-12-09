@@ -7,8 +7,15 @@ from .selector import spans
 
 def decode(data: bytes, encoding=None):
     if data.startswith(codecs.BOM_UTF8):
+        if encoding not in (None, "utf-8-sig"):
+            raise CodeVeilError(f"UTF-8 BOM conflicts with declared encoding {encoding}")
         text = data.decode("utf-8-sig")
         codec = "utf-8-sig"
+    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE,
+                          codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        raise CodeVeilError("Unsupported UTF-16 or UTF-32 BOM")
+    elif encoding == "utf-8-sig":
+        raise CodeVeilError("Declared encoding utf-8-sig requires a UTF-8 BOM")
     elif encoding:
         codec = encoding
         text = data.decode(codec)

@@ -2,6 +2,7 @@ import csv
 import io
 import json
 
+import pytest
 import yaml
 
 from codeveil.cli import main
@@ -80,7 +81,16 @@ def test_multiline_comments_cross_file_macros_and_optional_text(tmp_path, capfd)
     assert any(row["value"] == "'+Makefile" and row["path"] == "'+Makefile" for row in rows)
 
 
-def test_include_warning_when_only_contents_change(tmp_path, capfd):
+@pytest.mark.parametrize(("flags", "preserve", "after", "estimate", "warns"), [
+    ({"content": True}, [], "VeilCo/VeilCo.h", "FictCo/FictCo.h", True),
+    ({"content": False, "file_names": True}, [], "FictCo/FictCo.h", "FictCo/VeilCo.h", True),
+    ({"file_names": True}, ["source.c"], "FictCo/FictCo.h", "FictCo/VeilCo.h", True),
+    ({"directory_names": True}, [], "VeilCo/VeilCo.h", "VeilCo/FictCo.h", True),
+    ({"directory_names": True, "file_names": True}, [], "VeilCo/VeilCo.h", "VeilCo/VeilCo.h", False),
+])
+def test_include_warning_reports_actual_reference_and_path_estimate(
+    tmp_path, capfd, flags, preserve, after, estimate, warns
+):
     base = tmp_path.resolve()
     source = base / "code"
     source.mkdir()
@@ -89,10 +99,18 @@ def test_include_warning_when_only_contents_change(tmp_path, capfd):
     exchange.mkdir()
     args = ["--config-dir", str(home)]
     assert main([*args, "init"]) == 0
-    (home / "codeveil.yaml").write_text(
-        yaml.safe_dump({"original": str(source), "allow": ["**/*.c"]}), encoding="utf-8"
-    )
+    config = {
+        "original": str(source), "allow": ["**/*.c"], "transform": flags,
+        "preserve": preserve, "approved_residuals": {"content:source.c": ["FictCo"]},
+    }
+    (home / "codeveil.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     (home / "dictionary.yaml").write_bytes(b"FictCo: VeilCo\n")
-    (source / "source.c").write_bytes(b'#include "FictCo.h"\n')
+    (source / "source.c").write_bytes(b'// comment\n#include "FictCo/FictCo.h"\n')
     assert main([*args, "export", str(exchange)]) == 0
-    assert "include path changed" in capfd.readouterr().err
+    diagnostic = capfd.readouterr().err
+    assert bool(diagnostic) == warns
+    if warns:
+        assert "source.c:2: include path" in diagnostic
+        assert f"""'"FictCo/FictCo.h"' -> '"{after}"'""" in diagnostic
+        assert f"""estimated path: '"{estimate}"'""" in diagnostic
+        assert "name" in diagnostic

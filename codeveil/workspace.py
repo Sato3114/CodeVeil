@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import tempfile
+import uuid
 from functools import wraps
 from pathlib import Path
 
@@ -12,8 +13,8 @@ from .config import DEFAULT_CONFIG
 from .dictionary import CodeVeilError
 from .transformer import checked_forward, checked_reverse, decode
 from .verifier import (
-    absolute_path, check_layout, digest, inspect, is_link, isolated, portable_key,
-    read_file, relative_parts, require_residual_approval,
+    SESSION_MARKER, absolute_path, check_layout, digest, inspect, is_link, isolated, portable_key,
+    read_file, relative_parts, residual_findings,
     validate_component, walk,
 )
 
@@ -46,11 +47,26 @@ def load_state(config):
     if inspect(path, missing=True) is None:
         raise CodeVeilError("Run export before restoring, comparing, or applying")
     state = json.loads(read_file(path))
-    if state.get("version") != 2:
+    if state.get("version") != 3:
         raise CodeVeilError("Old session format; create a new export with --replace-session")
     if state["settings"] != settings_digest(config):
         raise CodeVeilError("Configuration or dictionary changed since export")
     return state
+
+
+def verify_session(edited, session_id):
+    try:
+        marker = json.loads(read_file(edited / SESSION_MARKER).decode("utf-8"))
+        if (
+            not isinstance(marker, dict) or set(marker) != {"version", "session_id"}
+            or type(marker["version"]) is not int or marker["version"] != 1
+            or str(uuid.UUID(marker["session_id"])) != marker["session_id"]
+        ):
+            raise ValueError("Invalid marker")
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        raise CodeVeilError(f"Missing or invalid export session marker: {edited / SESSION_MARKER}") from error
+    if marker["session_id"] != session_id:
+        raise CodeVeilError("Edited tree belongs to a different export session")
 
 
 def translate_path(path, config, conversion):
@@ -68,10 +84,14 @@ def translate_path(path, config, conversion):
     return result
 
 
-def write_files(root, files):
+def write_files(root, files, *, session_id=None):
     root.mkdir(mode=0o700)
     try:
         fill_files(root, files)
+        if session_id is not None:
+            marker = {"version": 1, "session_id": session_id}
+            with (root / SESSION_MARKER).open("xb") as handle:
+                handle.write(json.dumps(marker).encode("utf-8") + b"\n")
     except BaseException:
         shutil.rmtree(root)
         raise
@@ -119,7 +139,7 @@ def export(config, parent, *, replace_session=False, warn=lambda message: None):
     isolated(config.home, config.original, destination)
     if inspect(destination, missing=True) is not None:
         raise CodeVeilError(f"Destination already exists: {destination}")
-    require_residual_approval(root_name, config.dictionary, config.approvals, "root")
+    findings = list(residual_findings(root_name, config.dictionary, config.approvals, "root"))
 
     baseline = {}
     settings = settings_digest(config)
@@ -128,17 +148,21 @@ def export(config, parent, *, replace_session=False, warn=lambda message: None):
         path = absolute_path(config.original.joinpath(*relative_parts(source)))
         raw = read_file(path)
         baseline[source] = digest(raw)
-        text, codec = decode(raw, config.encoding_for(source))
+        try:
+            text, codec = decode(raw, config.encoding_for(source))
+        except (CodeVeilError, UnicodeError) as error:
+            raise CodeVeilError(f"{source}: {error}") from error
         enabled = config.flags["content"] and not config.keeps_content(source)
         output = checked_forward(text, config.dictionary, enabled)
-        if enabled and source.lower().endswith((".c", ".h")) and not (
-            config.flags.get("directory_names") and config.flags.get("file_names")
-        ):
-            from .scanner import includes_changed
+        if source.lower().endswith((".c", ".h")):
+            from .scanner import include_warnings
 
-            if includes_changed(text, config.dictionary):
-                warn(f"include path changed while name transformation is disabled: {source}")
-        encoded = output.encode(codec)
+            for warning in include_warnings(text, output, config, source, content_enabled=enabled):
+                warn(warning)
+        try:
+            encoded = output.encode(codec)
+        except UnicodeEncodeError as error:
+            raise CodeVeilError(f"{source}: replacement cannot be encoded as {codec}: {error}") from error
         decoded, _ = decode(encoded, codec)
         reversed_text = checked_reverse(decoded, config.dictionary, enabled)
         if reversed_text.encode(codec) != raw:
@@ -147,29 +171,32 @@ def export(config, parent, *, replace_session=False, warn=lambda message: None):
         name = translate_path(source, config, checked_forward)
         if name in files or translate_path(name, config, checked_reverse) != source:
             raise CodeVeilError(f"Path transformation collision: {source}")
-        require_residual_approval(name, config.dictionary, config.approvals, f"path:{name}")
-        require_residual_approval(output, config.dictionary, config.approvals, f"content:{name}")
+        findings.extend(residual_findings(name, config.dictionary, config.approvals, f"path:{name}"))
+        findings.extend(residual_findings(output, config.dictionary, config.approvals, f"content:{name}"))
         files[name] = encoded
         manifest[name] = {"original": source, "encoding": codec, "transform": enabled,
                           "export_hash": digest(encoded)}
 
+    if findings:
+        raise CodeVeilError("\n".join(findings))
     check_layout(files)
     verify_original(config, {"original": str(config.original), "baseline": baseline})
     if settings != settings_digest(config):
         raise CodeVeilError("Original or configuration changed while exporting")
-    write_files(destination, files)
+    session_id = str(uuid.uuid4())
+    write_files(destination, files, session_id=session_id)
     try:
-        save_state(config, {"version": 2, "original": str(config.original), "baseline": baseline,
-                            "settings": settings, "root_name": root_name, "files": manifest})
+        save_state(config, {"version": 3, "original": str(config.original), "baseline": baseline,
+                            "settings": settings, "session_id": session_id, "files": manifest})
     except BaseException:
         shutil.rmtree(destination)
         raise
     return destination
 
 
-def workspace_files(root):
+def workspace_files(root, *, session_marker=False):
     paths, seen = {}, {}
-    for path, is_dir in walk(root, edited=True):
+    for path, is_dir in walk(root, edited=True, session_marker=session_marker):
         name = path.relative_to(root).as_posix()
         key = tuple(map(portable_key, relative_parts(name)))
         if key in seen:
@@ -278,9 +305,8 @@ def restore(config, edited, parent, include=(), preserve=(), renames=(), *,
     isolated(config.home, config.original, edited, destination)
     if state.get("restored") and edited == Path(state["restored"]["path"]):
         raise CodeVeilError("The restored tree cannot be used as the edited export")
-    if edited.name != state["root_name"]:
-        raise CodeVeilError("Edited root name does not match the exported root name")
-    paths = workspace_files(edited)
+    verify_session(edited, state["session_id"])
+    paths = workspace_files(edited, session_marker=True)
     expected = state["files"]
     for name in (*include, *preserve):
         relative_parts(name)
@@ -340,10 +366,15 @@ def restore(config, edited, parent, include=(), preserve=(), renames=(), *,
         )
         text, detected = decode_for_restore(raw, name, codec, entry, encodings.get(name))
         result = checked_reverse(text, config.dictionary, enabled)
-        output_codec = codec if entry else detected
+        output_codec = codec or detected
         if original in restored:
             raise CodeVeilError(f"Restored path collides: {original}")
-        restored[original] = result.encode(output_codec)
+        try:
+            restored[original] = result.encode(output_codec)
+        except UnicodeEncodeError as error:
+            raise CodeVeilError(
+                f"{name}: restored content cannot be encoded as {output_codec}: {error}"
+            ) from error
         metadata[original] = [digest(restored[original]), output_codec,
                               entry["original"] if name in renamed else None]
     check_layout(restored)
@@ -361,15 +392,10 @@ def restore(config, edited, parent, include=(), preserve=(), renames=(), *,
 def decode_for_restore(raw, name, codec, entry, explicit):
     try:
         if explicit:
-            text, detected = decode(raw, explicit)
-            if detected != explicit:
-                raise CodeVeilError("The BOM does not match the declared input encoding")
-            return text, detected
+            return decode(raw, explicit)
         text, detected = decode(raw, codec)
-        if entry and (detected != codec or (
-            codec == "cp932" and digest(raw) != entry["export_hash"]
-            and not raw.isascii() and decode(raw)[1] != codec
-        )):
+        if (entry and codec == "cp932" and digest(raw) != entry["export_hash"]
+                and not raw.isascii() and decode(raw)[1] != codec):
             raise CodeVeilError("Edited encoding differs from or is ambiguous with the recorded encoding")
         return text, detected
     except (CodeVeilError, UnicodeError) as error:
@@ -413,7 +439,8 @@ def diff(config, restored):
     state, old_entries, actual = verified_changes(config, restored)
     for name in sorted(old_entries.keys() | actual.keys()):
         before = (
-            read_file(config.original.joinpath(*relative_parts(name))) if name in old_entries else b""
+            read_file(absolute_path(config.original.joinpath(*relative_parts(name))))
+            if name in old_entries else b""
         )
         after = actual.get(name, b"")
         if before == after and (name in old_entries) == (name in actual):
@@ -436,7 +463,31 @@ def diff(config, restored):
     verify_original(config, state)
 
 
-def replace_file(path, data, attributes, *, restore_attributes=False):
+def fingerprint(content_hash, entry):
+    return (content_hash, entry.st_dev, entry.st_ino, entry.st_mode, entry.st_mtime_ns)
+
+
+def check_file(path, expected):
+    absolute_path(path)
+    try:
+        entry = inspect(path, missing=True)
+        if expected is None:
+            matches = entry is None
+        elif entry is None:
+            matches = False
+        else:
+            content_hash = digest(read_file(path))
+            matches = (
+                content_hash == expected if isinstance(expected, str)
+                else fingerprint(content_hash, entry) == expected
+            )
+    except FileNotFoundError:
+        matches = False
+    if not matches:
+        raise CodeVeilError(f"Original file changed or destination is occupied: {path}")
+
+
+def replace_file(path, data, attributes, *, expected, restore_attributes=False):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
     try:
@@ -445,7 +496,10 @@ def replace_file(path, data, attributes, *, restore_attributes=False):
             shutil.copystat(attributes, temporary)
         else:
             shutil.copymode(attributes, temporary)
+        after = fingerprint(digest(data), temporary.stat())
+        check_file(path, expected)
         temporary.replace(path)
+        return after
     finally:
         if temporary.exists():
             temporary.chmod(stat.S_IWRITE | stat.S_IREAD)
@@ -489,7 +543,11 @@ def apply(config, restored, *, allow_delete=False):
             shutil.copystat(source, target)
             originals[name] = target
         (backup / "plan.json").write_bytes(json.dumps(
-            {"original": str(original), **changes, "retired_directories": retiring}, indent=2
+            {"original": str(original), **changes, "retired_directories": retiring,
+             "before": {name: state["baseline"][name]
+                        for name in changes["modified"] + changes["deleted"]},
+             "after": {name: digest(actual[name])
+                       for name in changes["added"] + changes["modified"]}}, indent=2
         ).encode("utf-8"))
         verify_original(config, state)
         if validate_targets(config, state, actual) != retiring:
@@ -498,58 +556,92 @@ def apply(config, restored, *, allow_delete=False):
         remove_backup(backup)
         raise
 
-    touched, written, created_dirs, removed_dirs = [], [], [], []
+    touched, written, created_dirs, removed_dirs = {}, {}, {}, {}
     try:
         for name in changes["deleted"]:
             path = absolute_path(original.joinpath(*relative_parts(name)))
+            check_file(path, state["baseline"][name])
             path.unlink()
-            touched.append(name)
+            touched[name] = None
         for name in retiring:
             directory = absolute_path(original.joinpath(*relative_parts(name)))
-            mode = stat.S_IMODE(directory.stat().st_mode)
+            mode = stat.S_IMODE(inspect(directory).st_mode)
             directory.rmdir()
-            removed_dirs.append((directory, mode))
+            removed_dirs[directory] = mode
         for name in changes["modified"]:
             path = absolute_path(original.joinpath(*relative_parts(name)))
-            replace_file(path, actual[name], originals[name])
-            touched.append(name)
+            touched[name] = replace_file(path, actual[name], originals[name],
+                                         expected=state["baseline"][name])
         for name in changes["added"]:
             for parent in parents(name):
                 directory = absolute_path(original.joinpath(*relative_parts(parent)))
                 entry = inspect(directory, missing=True)
                 if entry is None:
                     directory.mkdir()
-                    created_dirs.append(directory)
+                    info = inspect(directory)
+                    created_dirs[directory] = (info.st_dev, info.st_ino)
                 elif not stat.S_ISDIR(entry.st_mode):
                     raise CodeVeilError(f"Expected a directory: {directory}")
             path = absolute_path(original.joinpath(*relative_parts(name)))
             with path.open("xb") as handle:
-                written.append(path)
+                written[path] = fingerprint(digest(b""), inspect(path))
                 handle.write(actual[name])
+                handle.flush()
+            entry = inspect(path)
+            # Compare with the identity of the file created by the exclusive open.
+            written[path] = (
+                digest(actual[name]), *written[path][1:3], entry.st_mode, entry.st_mtime_ns
+            )
             prior = state["restored"]["files"][name][2]
             if prior in originals:
+                check_file(path, written[path])
                 shutil.copymode(originals[prior], path)
-    except BaseException:
-        try:
-            for path in reversed(written):
-                path = absolute_path(path)
-                if os.name == "nt":
-                    path.chmod(stat.S_IWRITE | stat.S_IREAD)
-                path.unlink()
-            for directory in reversed(created_dirs):
-                absolute_path(directory).rmdir()
-            for directory, mode in reversed(removed_dirs):
-                absolute_path(directory).mkdir()
-                directory.chmod(mode)
-            for name in reversed(touched):
-                saved = originals[name]
-                path = absolute_path(original.joinpath(*relative_parts(name)))
-                replace_file(path, read_file(saved), saved, restore_attributes=True)
-        except (OSError, CodeVeilError) as error:
-            raise CodeVeilError(f"Rollback failed: {error}. Original files are backed up at {backup}") from error
+                written[path] = fingerprint(digest(actual[name]), inspect(path))
+    except BaseException as error:
+        failures = rollback(original, originals, touched, written, created_dirs, removed_dirs)
+        if failures:
+            raise CodeVeilError(
+                f"Apply interrupted: {error}\nRollback failed:\n" + "\n".join(failures)
+                + f"\nOriginal files are backed up at {backup}"
+            ) from error
         remove_backup(backup)
         raise
     try:
         remove_backup(backup)
     except OSError as error:
         raise CodeVeilError(f"Apply succeeded; backup cleanup failed at {backup}") from error
+
+
+
+def rollback(original, originals, touched, written, created_dirs, removed_dirs):
+    failures = []
+    for path, expected in reversed(written.items()):
+        try:
+            check_file(path, expected)
+            if os.name == "nt":
+                path.chmod(stat.S_IWRITE | stat.S_IREAD)
+            path.unlink()
+        except (OSError, CodeVeilError) as error:
+            failures.append(f"{path}: {error}")
+    for directory, identity in reversed(created_dirs.items()):
+        try:
+            entry = inspect(absolute_path(directory))
+            if (entry.st_dev, entry.st_ino) != identity:
+                raise CodeVeilError("Directory changed after apply")
+            directory.rmdir()
+        except (OSError, CodeVeilError) as error:
+            failures.append(f"{directory}: {error}")
+    for directory, mode in reversed(removed_dirs.items()):
+        try:
+            absolute_path(directory).mkdir()
+            directory.chmod(mode)
+        except (OSError, CodeVeilError) as error:
+            failures.append(f"{directory}: {error}")
+    for name, expected in reversed(touched.items()):
+        try:
+            saved = originals[name]
+            path = absolute_path(original.joinpath(*relative_parts(name)))
+            replace_file(path, read_file(saved), saved, expected=expected, restore_attributes=True)
+        except (OSError, CodeVeilError) as error:
+            failures.append(f"{name}: {error}")
+    return failures

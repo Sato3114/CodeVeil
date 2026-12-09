@@ -71,8 +71,8 @@ class Config:
                 or any(type(value) is not bool for value in flags.values())):
             raise CodeVeilError("Invalid transform settings")
         encoding = raw.get("encoding")
-        if encoding not in (None, "utf-8", "cp932"):
-            raise CodeVeilError("encoding must be null, utf-8, or cp932")
+        if encoding not in (None, "utf-8", "utf-8-sig", "cp932"):
+            raise CodeVeilError("encoding must be null, utf-8, utf-8-sig, or cp932")
         overrides = raw.get("encoding_overrides", {})
         if not isinstance(overrides, dict) or any(
             value not in ("utf-8", "utf-8-sig", "cp932") for value in overrides.values()

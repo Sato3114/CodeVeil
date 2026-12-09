@@ -147,10 +147,10 @@ def test_apply_rolls_back_partial_changes(project, monkeypatch):
     restored = restore(config, edited, base / "restored")
     replace_file = workspace.replace_file
 
-    def fail_write(path, data, attributes, *, restore_attributes=False):
+    def fail_write(path, data, attributes, *, expected, restore_attributes=False):
         if not restore_attributes:
             raise PermissionError("simulated replacement failure")
-        return replace_file(path, data, attributes, restore_attributes=restore_attributes)
+        return replace_file(path, data, attributes, expected=expected, restore_attributes=restore_attributes)
 
     monkeypatch.setattr(workspace, "replace_file", fail_write)
     with pytest.raises(PermissionError):
@@ -445,3 +445,195 @@ def test_backup_retained_on_rollback_failure(project, monkeypatch):
     plan = json.loads((backup / "plan.json").read_bytes())
     assert plan["original"] == str(source)
     assert plan["deleted"] == ["delete.c"]
+
+
+def test_session_marker_allows_relocated_and_renamed_tree(project):
+    import json
+
+    from codeveil.verifier import SESSION_MARKER
+
+    base, source, home = project
+    config = Config.load(home)
+    edited = export(config, base / "exchange")
+    marker = json.loads((edited / SESSION_MARKER).read_bytes())
+    state = json.loads((home / "state.json").read_bytes())
+    assert marker == {"version": 1, "session_id": state["session_id"]}
+    moved = edited.rename(base / "relocated")
+    (moved / "delete.c").write_bytes(b"int VeilCo_changed;\n")
+    restored = restore(config, moved, base / "restored")
+    assert not (restored / SESSION_MARKER).exists()
+    apply(config, restored)
+    assert not (source / SESSION_MARKER).exists()
+    assert (source / "delete.c").read_bytes() == b"int FictCo_changed;\n"
+
+
+def test_session_rejects_same_name_old_export(project):
+    base, _, home = project
+    config = Config.load(home)
+    first = export(config, base / "exchange")
+    second_parent = base / "second"
+    second_parent.mkdir()
+    second = export(config, second_parent, replace_session=True)
+    assert first.name == second.name
+    with pytest.raises(CodeVeilError, match="different export session"):
+        restore(config, first, base / "restored")
+    assert restore(config, second, base / "restored").is_dir()
+
+
+@pytest.mark.parametrize("bad_marker", [None, b"{", b'{"version": 1, "session_id": "invalid"}'])
+def test_restore_rejects_missing_or_invalid_marker(project, bad_marker):
+    from codeveil.verifier import SESSION_MARKER
+
+    base, _, home = project
+    config = Config.load(home)
+    edited = export(config, base / "exchange")
+    marker = edited / SESSION_MARKER
+    if bad_marker is None:
+        marker.unlink()
+    else:
+        marker.write_bytes(bad_marker)
+    with pytest.raises(CodeVeilError, match="Missing or invalid export session marker"):
+        restore(config, edited, base / "restored")
+    assert not list((base / "restored").iterdir())
+
+
+def test_old_state_requires_reexport(project):
+    import json
+
+    base, _, home = project
+    config = Config.load(home)
+    edited = export(config, base / "exchange")
+    (home / "state.json").write_bytes(json.dumps({"version": 2}).encode("utf-8"))
+    with pytest.raises(CodeVeilError, match="Old session format.*--replace-session"):
+        restore(config, edited, base / "restored")
+
+
+@pytest.mark.parametrize("operation", ["delete", "modify"])
+def test_apply_rechecks_file_at_mutation(project, monkeypatch, operation):
+    import codeveil.workspace as workspace
+
+    base, source, home = project
+    config = Config.load(home)
+    edited = export(config, base / "exchange")
+    if operation == "delete":
+        (edited / "delete.c").unlink()
+    else:
+        (edited / "delete.c").write_bytes(b"int tool_change;\n")
+    restored = restore(config, edited, base / "restored")
+    check = workspace.check_file
+    target = source / "delete.c"
+
+    def edit_before_operation(path, expected):
+        if path == target:
+            target.write_bytes(b"int external_change;\n")
+        check(path, expected)
+
+    monkeypatch.setattr(workspace, "check_file", edit_before_operation)
+    with pytest.raises(CodeVeilError, match="Original file changed"):
+        apply(config, restored, allow_delete=True)
+    assert target.read_bytes() == b"int external_change;\n"
+
+
+@pytest.mark.parametrize("operation", ["delete", "modify", "add"])
+def test_rollback_preserves_external_changes_and_backup(project, monkeypatch, operation):
+    from pathlib import Path
+
+    base, source, home = project
+    config = Config.load(home)
+    edited = export(config, base / "exchange")
+    (edited / "VeilCoSrc" / "VeilCo.c").write_bytes(b"int VeilCo = 2;\n")
+    if operation == "delete":
+        (edited / "delete.c").unlink()
+        target = source / "delete.c"
+    elif operation == "modify":
+        target = source / "FictCoSrc" / "FictCo.c"
+    else:
+        (edited / "added.c").write_bytes(b"int added;\n")
+        target = source / "added.c"
+    (edited / "last.c").write_bytes(b"int last;\n")
+    restored = restore(config, edited, base / "restored",
+                       include=["added.c", "last.c"] if operation == "add" else ["last.c"])
+    open_file = Path.open
+
+    def fail_last(path, mode="r", *args, **kwargs):
+        if path == source / "last.c" and mode == "xb":
+            target.write_bytes(b"int external_change;\n")
+            raise PermissionError("simulated final write failure")
+        return open_file(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_last)
+    with pytest.raises(CodeVeilError, match="Rollback failed") as failure:
+        apply(config, restored, allow_delete=True)
+    assert target.read_bytes() == b"int external_change;\n"
+    (backup,) = (home / ".codeveil-recovery").iterdir()
+    assert str(backup) in str(failure.value)
+    assert target.name in str(failure.value)
+    if operation != "modify":
+        assert (source / "FictCoSrc" / "FictCo.c").read_bytes() == b"int FictCo;\r\n"
+
+
+def test_new_destination_created_during_apply_is_not_overwritten(project, monkeypatch):
+    from pathlib import Path
+
+    base, source, home = project
+    config = Config.load(home)
+    edited = export(config, base / "exchange")
+    (edited / "added.c").write_bytes(b"int added;\n")
+    restored = restore(config, edited, base / "restored", include=["added.c"])
+    open_file = Path.open
+
+    def create_before_open(path, mode="r", *args, **kwargs):
+        if path == source / "added.c" and mode == "xb":
+            with open_file(path, "wb") as handle:
+                handle.write(b"int unrelated;\n")
+        return open_file(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", create_before_open)
+    with pytest.raises(FileExistsError):
+        apply(config, restored)
+    assert (source / "added.c").read_bytes() == b"int unrelated;\n"
+
+
+def test_export_reports_multiple_residual_locations(project):
+    base, source, home = project
+    (home / "dictionary.yaml").write_bytes(b"FictCo: VeilCo\nInternal: Disclosed\n")
+    config = update_settings(home, transform={"content": False},
+                             approved_residuals={"content:delete.c": ["FictCo"]})
+    (source / "delete.c").write_bytes(b"// FictCo\r\n// Internal Internal\n")
+    with pytest.raises(CodeVeilError) as failure:
+        export(config, base / "exchange")
+    report = str(failure.value)
+    assert "root (line 1, column 1): 'FictCo'" in report
+    assert "path:FictCoSrc/FictCo.c" in report
+    assert "content:delete.c (line 2, column 4): 'Internal'" in report
+    assert "content:delete.c (line 2, column 13): 'Internal'" in report
+    assert "content:delete.c (line 1" not in report
+    assert not list((base / "exchange").iterdir())
+
+
+@pytest.mark.parametrize(("source_codec", "edited_codec"), [
+    ("utf-8-sig", "utf-8"), ("utf-8", "utf-8-sig"), ("cp932", "utf-8"),
+])
+def test_explicit_edited_encoding_retains_original_codec(project, source_codec, edited_codec):
+    base, source, home = project
+    original = source / "delete.c"
+    original.write_bytes("// 架空社\r\nint FictCo;\n".encode(source_codec))
+    config = update_settings(home, encoding_overrides={"delete.c": source_codec})
+    edited = export(config, base / "exchange")
+    changed = "// 架空社\r\nint VeilCo = 1;\n"
+    (edited / "delete.c").write_bytes(changed.encode(edited_codec))
+    restored = restore(config, edited, base / "restored",
+                       input_encodings=[("delete.c", edited_codec)])
+    expected = changed.replace("VeilCo", "FictCo").encode(source_codec)
+    assert (restored / "delete.c").read_bytes() == expected
+
+
+def test_restore_rejects_characters_unrepresentable_in_original_encoding(project):
+    base, source, home = project
+    (source / "delete.c").write_bytes("// 架空社\r\n".encode("cp932"))
+    config = update_settings(home, encoding_overrides={"delete.c": "cp932"})
+    edited = export(config, base / "exchange")
+    (edited / "delete.c").write_bytes("// 架空社 🐈\r\n".encode("utf-8"))
+    with pytest.raises(CodeVeilError, match="delete.c: restored content cannot be encoded as cp932"):
+        restore(config, edited, base / "restored", input_encodings=[("delete.c", "utf-8")])
+    assert not list((base / "restored").iterdir())
