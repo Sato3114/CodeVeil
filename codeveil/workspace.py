@@ -11,7 +11,8 @@ from pathlib import Path
 
 from .config import DEFAULT_CONFIG
 from .dictionary import CodeVeilError
-from .transformer import checked_forward, checked_reverse, decode
+from .review import Review
+from .transformer import checked_reverse, decode
 from .verifier import (
     SESSION_MARKER, absolute_path, check_layout, digest, inspect, is_link, isolated, portable_key,
     read_file, relative_parts, residual_findings,
@@ -69,10 +70,10 @@ def verify_session(edited, session_id):
         raise CodeVeilError("Edited tree belongs to a different export session")
 
 
-def translate_path(path, config, conversion):
+def restore_path(path, config):
     parts = relative_parts(path)
     converted = [
-        conversion(part, config.dictionary) if config.flags.get(
+        checked_reverse(part, config.dictionary, word_matches=config.word_matches) if config.flags.get(
             "file_names" if index == len(parts) - 1 else "directory_names"
         ) else part
         for index, part in enumerate(parts)
@@ -82,6 +83,24 @@ def translate_path(path, config, conversion):
     result = "/".join(converted)
     relative_parts(result)
     return result
+
+
+def export_path(source, config, review):
+    parts = relative_parts(source)
+    output, kept = [], set()
+    source_offset = output_offset = 0
+    for index, part in enumerate(parts):
+        final = index == len(parts) - 1
+        enabled = config.flags.get("file_names" if final else "directory_names")
+        location = "path:" + "/".join(parts[:index + 1])
+        result, positions = review.convert(part, location, enabled, column_offset=source_offset)
+        output.append(validate_component(result))
+        kept.update((term, output_offset + position) for term, position in positions)
+        source_offset += len(part) + 1
+        output_offset += len(result) + 1
+    name = "/".join(output)
+    relative_parts(name)
+    return name, kept
 
 
 def write_files(root, files, *, session_id=None):
@@ -122,28 +141,22 @@ def exclusive_session(operation):
     return run
 
 
-@exclusive_session
-def export(config, parent, *, replace_session=False, warn=lambda message: None):
-    if not replace_session and inspect(config.home / "state.json", missing=True) is not None:
-        raise CodeVeilError("An export session already exists; use --replace-session")
+def prepare_export(config, review, *, warn=None):
     selected = config.selected_files()
     if not selected:
         raise CodeVeilError("The export allow list selects no files")
     check_layout(selected)
-    parent = absolute_path(parent)
     root_name = validate_component(config.original.name)
-    if config.flags.get("root_name"):
-        root_name = validate_component(checked_forward(root_name, config.dictionary))
+    root_name, kept = review.convert(root_name, "root", config.flags.get("root_name"))
+    validate_component(root_name)
     relative_parts(root_name)
-    destination = parent / root_name
-    isolated(config.home, config.original, destination)
-    if inspect(destination, missing=True) is not None:
-        raise CodeVeilError(f"Destination already exists: {destination}")
-    findings = list(residual_findings(root_name, config.dictionary, config.approvals, "root"))
+    findings = list(residual_findings(root_name, config.dictionary, config.approvals, "root", kept))
 
     baseline = {}
-    settings = settings_digest(config)
     files, manifest = {}, {}
+    names = {source: export_path(source, config, review) for source in selected}
+    exported_paths = {source: name for source, (name, _) in names.items()} if config.word_matches else None
+
     for source in selected:
         path = absolute_path(config.original.joinpath(*relative_parts(source)))
         raw = read_file(path)
@@ -153,33 +166,63 @@ def export(config, parent, *, replace_session=False, warn=lambda message: None):
         except (CodeVeilError, UnicodeError) as error:
             raise CodeVeilError(f"{source}: {error}") from error
         enabled = config.flags["content"] and not config.keeps_content(source)
-        output = checked_forward(text, config.dictionary, enabled)
-        if source.lower().endswith((".c", ".h")):
+        output, kept = review.convert(text, f"content:{source}", enabled)
+        if warn is not None and source.lower().endswith((".c", ".h")):
             from .scanner import include_warnings
 
-            for warning in include_warnings(text, output, config, source, content_enabled=enabled):
+            for warning in include_warnings(
+                text, output, config, source, content_enabled=enabled,
+                exported_paths=exported_paths,
+            ):
                 warn(warning)
         try:
             encoded = output.encode(codec)
         except UnicodeEncodeError as error:
             raise CodeVeilError(f"{source}: replacement cannot be encoded as {codec}: {error}") from error
         decoded, _ = decode(encoded, codec)
-        reversed_text = checked_reverse(decoded, config.dictionary, enabled)
+        reversed_text = checked_reverse(decoded, config.dictionary, enabled, word_matches=config.word_matches)
         if reversed_text.encode(codec) != raw:
             raise CodeVeilError(f"Round-trip byte mismatch: {source}")
 
-        name = translate_path(source, config, checked_forward)
-        if name in files or translate_path(name, config, checked_reverse) != source:
+        name, path_kept = names[source]
+        if name in files or restore_path(name, config) != source:
             raise CodeVeilError(f"Path transformation collision: {source}")
-        findings.extend(residual_findings(name, config.dictionary, config.approvals, f"path:{name}"))
-        findings.extend(residual_findings(output, config.dictionary, config.approvals, f"content:{name}"))
+        findings.extend(residual_findings(name, config.dictionary, config.approvals, f"path:{name}", path_kept))
+        findings.extend(residual_findings(output, config.dictionary, config.approvals, f"content:{name}", kept))
         files[name] = encoded
         manifest[name] = {"original": source, "encoding": codec, "transform": enabled,
                           "export_hash": digest(encoded)}
 
-    if findings:
-        raise CodeVeilError("\n".join(findings))
     check_layout(files)
+    return root_name, files, manifest, baseline, findings
+
+
+def review_export(config, *, details=False):
+    if not config.word_matches:
+        raise CodeVeilError("Set match_mode: words to review dictionary matches")
+    review = Review(config)
+    _, _, _, _, findings = prepare_export(config, review)
+    return "\n".join(filter(None, (review.render(details=details), "\n".join(findings)))) or "No dictionary matches"
+
+
+@exclusive_session
+def export(config, parent, *, replace_session=False, warn=lambda message: None, report=None):
+    if not replace_session and inspect(config.home / "state.json", missing=True) is not None:
+        raise CodeVeilError("An export session already exists; use --replace-session")
+    parent = absolute_path(parent)
+    settings = settings_digest(config)
+    review = Review(config)
+    root_name, files, manifest, baseline, findings = prepare_export(config, review, warn=warn)
+    pending = review.render("pending")
+    if pending or findings:
+        raise CodeVeilError("\n".join(filter(None, (
+            f"Review required (run codeveil review):\n{pending}" if pending else "",
+            "\n".join(findings),
+        ))))
+    destination = parent / root_name
+    isolated(config.home, config.original, destination)
+    if inspect(destination, missing=True) is not None:
+        raise CodeVeilError(f"Destination already exists: {destination}")
     verify_original(config, {"original": str(config.original), "baseline": baseline})
     if settings != settings_digest(config):
         raise CodeVeilError("Original or configuration changed while exporting")
@@ -191,6 +234,8 @@ def export(config, parent, *, replace_session=False, warn=lambda message: None):
     except BaseException:
         shutil.rmtree(destination)
         raise
+    if report is not None and review.groups:
+        report(review.render())
     return destination
 
 
@@ -332,7 +377,7 @@ def restore(config, edited, parent, include=(), preserve=(), renames=(), *,
     translated = {}
     for name in paths:
         try:
-            original = translate_path(name, config, checked_reverse)
+            original = restore_path(name, config)
         except CodeVeilError as error:
             raise CodeVeilError(f"{name}: cannot restore path: {error}") from error
         if name in permitted and config.is_excluded(original):
@@ -368,7 +413,7 @@ def restore(config, edited, parent, include=(), preserve=(), renames=(), *,
             config.flags["content"] and name not in preserve and not config.keeps_content(original)
         )
         text, detected = decode_for_restore(raw, name, codec, entry, encodings.get(name))
-        result = checked_reverse(text, config.dictionary, enabled)
+        result = checked_reverse(text, config.dictionary, enabled, word_matches=config.word_matches)
         output_codec = codec or detected
         if original in restored:
             raise CodeVeilError(f"Restored path collides: {original}")

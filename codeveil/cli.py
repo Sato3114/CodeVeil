@@ -21,6 +21,10 @@ def parser():
     scan.add_argument("--format", choices=("json", "csv"), default="json")
     scan.add_argument("--output", help="new report file outside the source tree")
 
+    review = commands.add_parser("review", help="preview automatic replacements and review ambiguous matches")
+    review.add_argument("--details", action="store_true", help="show all occurrences and line-scoped decisions")
+    review.add_argument("--output", help="new private report file outside the source tree")
+
     export = commands.add_parser("export", help="create a pseudonymized tree")
     export.add_argument("--replace-session", action="store_true", help="replace the private session state")
     export.add_argument("parent", help="existing parent directory for the exported tree")
@@ -56,8 +60,11 @@ def main(argv=None):
             workspace.init(args.config_dir)
             return 0
         config = Config.load(args.config_dir)
-        if args.command == "scan":
-            report = scanner.format_report(scanner.scan(config, scan_text=args.text), args.format)
+        if args.command in ("scan", "review"):
+            if args.command == "scan":
+                report = scanner.format_report(scanner.scan(config, scan_text=args.text), args.format)
+            else:
+                report = workspace.review_export(config, details=args.details) + "\n"
             if args.output:
                 path = absolute_path(args.output)
                 isolated(path, config.original)
@@ -67,7 +74,7 @@ def main(argv=None):
                 write_utf8(report)
         elif args.command == "export":
             print(workspace.export(config, args.parent, replace_session=args.replace_session,
-                                   warn=print_warning))
+                                   warn=print_warning, report=lambda message: print(message, file=sys.stderr)))
         elif args.command == "restore":
             print(workspace.restore(config, args.edited, args.parent, args.include, args.preserve,
                                     args.rename, input_encodings=args.input_encoding, warn=print_warning))

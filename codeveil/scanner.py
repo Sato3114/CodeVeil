@@ -2,29 +2,19 @@
 import csv
 import io
 import json
+import posixpath
 import re
 from collections import defaultdict
 
 import tree_sitter_c
 from tree_sitter import Language, Parser
 
+from .selector import pieces
 from .transformer import decode
 from .verifier import absolute_path, read_file, relative_parts
 
 IDENTIFIERS = {"identifier", "field_identifier", "type_identifier", "statement_identifier"}
 MACRO_DEFINITIONS = {"preproc_def", "preproc_function_def"}
-WORDS = re.compile(r"[^\W_]+", re.UNICODE)
-CASE_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
-
-
-def pieces(value):
-    for match in WORDS.finditer(value):
-        offset = match.start()
-        for part in CASE_BOUNDARY.split(match[0]):
-            yield part, offset
-            offset += len(part)
-
-
 def include_references(text, parser):
     pending = [parser.parse(text.encode("utf-8")).root_node]
     while pending:
@@ -40,7 +30,7 @@ def include_references(text, parser):
             yield path.start_point.row + 1, reference
 
 
-def include_warnings(text, output, config, source, *, content_enabled):
+def include_warnings(text, output, config, source, *, content_enabled, exported_paths=None):
     directory_names = config.flags.get("directory_names")
     file_names = config.flags.get("file_names")
     if not config.dictionary.forward or (text == output and not (directory_names or file_names)):
@@ -50,15 +40,27 @@ def include_warnings(text, output, config, source, *, content_enabled):
     if not before_refs:
         return
     after_refs = before_refs if text == output else dict(include_references(output, parser))
-    replace = config.dictionary.replacement()
+    replace = config.dictionary.replacement() if exported_paths is None else None
     for line, before in before_refs.items():
         after = after_refs.get(line)
-        parts = re.split(r"([/\\])", before[1:-1])
-        if directory_names:
-            parts[:-1:2] = [replace(part) for part in parts[:-1:2]]
-        if file_names:
-            parts[-1] = replace(parts[-1])
-        expected = before[0] + "".join(parts) + before[-1]
+        if exported_paths is None:
+            parts = re.split(r"([/\\])", before[1:-1])
+            if directory_names:
+                parts[:-1:2] = [replace(part) for part in parts[:-1:2]]
+            if file_names:
+                parts[-1] = replace(parts[-1])
+            expected = before[0] + "".join(parts) + before[-1]
+        else:
+            literal = before[1:-1].replace("\\", "/")
+            local = posixpath.normpath(posixpath.join(posixpath.dirname(source), literal))
+            expected = before
+            if before[0] == '"' and local in exported_paths:
+                target = posixpath.relpath(exported_paths[local], posixpath.dirname(exported_paths[source]) or ".")
+                expected = before[0] + target + before[-1]
+            elif literal in exported_paths:
+                expected = before[0] + exported_paths[literal] + before[-1]
+            if "\\" in before[1:-1] and "/" not in before[1:-1]:
+                expected = expected.replace("/", "\\")
         if after == expected:
             continue
         if after is None:

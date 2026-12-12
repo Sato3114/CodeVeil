@@ -51,10 +51,15 @@ def checked_forward(text, dictionary, enabled=True):
     return result
 
 
-def checked_reverse(text, dictionary, enabled=True):
+def checked_reverse(text, dictionary, enabled=True, *, word_matches=False):
     if not enabled:
         return text
     result = transform(text, dictionary.replacement(reverse=True), enabled)
-    if checked_forward(result, dictionary) != text:
+    if word_matches:
+        # An alias can acquire different case boundaries from the original, or
+        # occur in an edited identifier. Interpret it as an exact literal.
+        if any(alias in result for alias in dictionary.forward.values()):
+            raise CodeVeilError("Edited text creates a pseudonym during reverse replacement")
+    elif checked_forward(result, dictionary) != text:
         raise CodeVeilError("Edited text cannot be reversed unambiguously")
     return result

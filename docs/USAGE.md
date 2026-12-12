@@ -16,6 +16,33 @@
 
 パスは原本を基準に `/` 区切りで記述し、OS にかかわらず大文字・小文字を区別します。ワイルドカードを含む YAML の値は引用符で囲みます。`*` は1階層内でゼロ文字以上、`?` は1文字、独立した `**` はゼロ階層以上に一致します。`"**/*.c"` は直下の `main.c` にも一致します。
 
+### 曖昧な一致を確認する
+
+`codeveil init` は `match_mode: words` を設定します。既存の設定で使う場合はこの行を追加してください。項目のない設定と `match_mode: substring` は従来の部分文字列置換を使います。作業中のセッションでは設定を変える前に復元まで済ませてください。
+
+たとえば辞書に `NEC: Zeta` がある場合、次のように扱います。
+
+| 原本の表記 | 動作 |
+| --- | --- |
+| `NEC`、`NEC_DEVICE`、`getNECStatus` | 大文字・小文字まで一致し、単語として区切れるので自動置換 |
+| `CONNECT`、`GETNECSTATUS` | 単語や識別子の途中にあるため、確認候補 |
+| `nec`、`NecDevice` | 大文字・小文字の違いを含むため、確認候補 |
+
+1. `codeveil --config-dir private review` を実行します。自動置換と確認候補が、原本の相対パス、行・列、件数、行の抜粋とともに表示されます。必要なら `--details` で全出現箇所と行ごとの設定例を確認します。
+2. `pending` の下に出た設定例を `private/codeveil.yaml` の `reviewed_matches` に貼り付け、保持するものを `keep`、置換する完全一致を `replace` にします。設定を保存すると同じ判断を次回も再利用できます。
+3. 再度 `review` で確認し、`export` を実行します。保留中の候補がある間は作業コピーの生成が止まります。成功時は置換の結果がローカルの端末に表示されます。
+
+```yaml
+reviewed_matches:
+  - {location: "content:src/main.c", term: NEC, token: CONNECT, action: keep}
+  - {location: "content:src/main.c", term: NEC, token: GETNECSTATUS, action: replace}
+  - {location: "content:src/main.c", term: NEC, token: NecDevice, spelling: Nec, action: keep}
+```
+
+大小文字の違う候補を置換する場合は、実際の表記を辞書に追加して、表記ごとに異なる仮名を割り当てます。`review` をやり直すと、その表記に対する単語境界の判定が行われます。同じファイル内の同じトークンに別の判断が必要なときは、`--details` の `context` 付き設定を使います。その場合は原本の該当行全体が一致する箇所だけに判断が適用されます。
+
+パスの候補では原本の `path:src/file.c`、フォルダーの `path:src`、プロジェクト名の `root` が表示されます。変換を無効にしている場所では、辞書と同じ表記の残存は以下の `approved_residuals` で確認します。レビューの出力や設定には原文が含まれるため、手元の非共有領域で扱ってください。
+
 ### 名前と文字コード
 
 `transform` では `content`（中身）、`root_name`（作業コピーのルート名）、`directory_names`（中間フォルダー名）、`file_names`（ファイル名）を個別に指定します。既定で有効なのは `content` です。パスの変換を有効にしたら、エクスポートが表示する場所を使ってください。

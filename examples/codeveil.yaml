@@ -26,4 +26,7 @@ transform:
   root_name: false
   directory_names: false
   file_names: false
+# Run codeveil review and copy decisions here before export.
+match_mode: words
+reviewed_matches: []
 approved_residuals: {}

@@ -134,16 +134,17 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def residual_findings(text, dictionary, approved, location):
+def residual_findings(text, dictionary, approved, location, kept=()):
     starts = None
     for term in dictionary.forward:
         if term in approved.get(location, ()):
             continue
         offset = text.find(term)
         while offset != -1:
-            if starts is None:
-                starts = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text))]
-            line = bisect_right(starts, offset)
-            column = offset - starts[line - 1] + 1
-            yield f"Unapproved original term remains at {location} (line {line}, column {column}): {term!r}"
+            if (term, offset) not in kept:
+                if starts is None:
+                    starts = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text))]
+                line = bisect_right(starts, offset)
+                column = offset - starts[line - 1] + 1
+                yield f"Unapproved original term remains at {location} (line {line}, column {column}): {term!r}"
             offset = text.find(term, offset + 1)

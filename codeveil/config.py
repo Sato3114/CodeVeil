@@ -20,6 +20,8 @@ transform:
   root_name: false
   directory_names: false
   file_names: false
+match_mode: words
+reviewed_matches: []
 # Keys are output locations such as "content:src/main.c", "path:src/main.c",
 # or "root". Values are lists of exact dictionary originals to permit there.
 approved_residuals: {}
@@ -38,6 +40,8 @@ class Config:
     flags: dict
     approvals: dict
     dictionary: Dictionary
+    word_matches: bool
+    reviewed: dict
 
     @classmethod
     def load(cls, directory):
@@ -49,7 +53,7 @@ class Config:
         raw = load_yaml(settings)
         if not isinstance(raw, dict) or set(raw) - {
             "original", "allow", "exclude", "preserve", "encoding", "transform",
-            "approved_residuals", "encoding_overrides",
+            "approved_residuals", "encoding_overrides", "match_mode", "reviewed_matches",
         }:
             raise CodeVeilError("Invalid configuration keys")
         if not isinstance(raw.get("original"), str) or not raw["original"]:
@@ -82,22 +86,44 @@ class Config:
             (pattern, compile_pattern(pattern), codec) for pattern, codec in overrides.items()
         )
         rules = Dictionary.load(dictionary)
+        mode = raw.get("match_mode", "substring")
+        if mode not in ("words", "substring"):
+            raise CodeVeilError("match_mode must be words or substring")
+        reviewed = {}
+        entries = raw.get("reviewed_matches", [])
+        if not isinstance(entries, list) or (entries and mode != "words"):
+            raise CodeVeilError("reviewed_matches must be a list and requires match_mode: words")
+        for entry in entries:
+            required = {"location", "term", "token", "action"}
+            if (not isinstance(entry, dict) or not required <= entry.keys()
+                    or entry.keys() - required - {"context", "spelling"}
+                    or not all(isinstance(value, str) for value in entry.values())):
+                raise CodeVeilError("A reviewed match requires location, term, token, and action")
+            location, term, token, action = (entry[key] for key in ("location", "term", "token", "action"))
+            spelling = entry.get("spelling", term)
+            context = entry.get("context")
+            validate_location(location)
+            key = (location, term, token, spelling, context)
+            if spelling != term and action == "replace":
+                raise CodeVeilError("Add the exact spelling to the dictionary with its own pseudonym")
+            if (term not in rules.forward or spelling.casefold() != term.casefold() or spelling not in token
+                    or any(c in token for c in "\r\n\0")
+                    or (context is not None and (token not in context or any(c in context for c in "\r\n\0")))
+                    or action not in ("pending", "keep", "replace") or key in reviewed):
+                raise CodeVeilError("Invalid or duplicate reviewed match")
+            reviewed[key] = action
         approvals = raw.get("approved_residuals", {})
         if not isinstance(approvals, dict):
             raise CodeVeilError("Invalid approved_residuals mapping")
         for location, terms in approvals.items():
-            kind, separator, path = location.partition(":")
-            if location != "root":
-                if kind not in ("content", "path") or not separator:
-                    raise CodeVeilError("Invalid residual approval location")
-                relative_parts(path)
+            validate_location(location)
             if not isinstance(terms, list) or any(
                 not isinstance(term, str) or term not in rules.forward for term in terms
             ):
                 raise CodeVeilError("Residual approvals must list exact dictionary originals")
         return cls(home, original_path, selections["allow"], selections["exclude"],
                    selections["preserve"], encoding, encoding_overrides,
-                   {"content": True, **flags}, approvals, rules)
+                   {"content": True, **flags}, approvals, rules, mode == "words", reviewed)
 
     def matches(self, path):
         return (any(regex.fullmatch(path) for _, regex in self.allowed)
@@ -136,6 +162,14 @@ class Config:
             if "*" not in name and "?" not in name and name not in names and self.matches(name):
                 raise CodeVeilError(f"Allow-listed file is missing or unsafe: {name}")
         return sorted(names)
+
+
+def validate_location(location):
+    if location != "root":
+        kind, _, path = location.partition(":")
+        if kind not in ("content", "path"):
+            raise CodeVeilError("Invalid review or residual approval location")
+        relative_parts(path)
 
 
 def compile_pattern(pattern):
